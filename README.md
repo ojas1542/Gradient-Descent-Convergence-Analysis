@@ -1,2 +1,2 @@
 # Gradient-Descent-Convergence-Analysis
-Analysis of QR models under different loss convergence profiles
+Analysis of dynamics of gradient descent under large-order step-sizes (learning rates)
