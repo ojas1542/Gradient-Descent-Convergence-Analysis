@@ -1,20 +1,31 @@
+# Modified `track_runtime.py`
+
 import sys
 import os
 import time
-import importlib
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_experiment as exp
 
-runtime_records = []
+exp.CONFIGS = [
+    (regime, activation)
+    for regime, activation in exp.CONFIGS
+    if regime.lower() == "orthogonal"
+    and activation.lower() == "quadratic"
+]
 
-import itertools
+# Number of repeated timing runs for averaging
+N_RUNS = 50
+
+train_records = []
+ergodic_records = []
+
 
 def _build_key_sequence():
     """
     Yield (m, regime, activation, sigma, phase) in the exact order that
-    train() will be called during the full experiment run.
+    train() will be called during the experiment run.
     """
     for m in exp.Ms:
         for regime, activation in exp.CONFIGS:
@@ -22,29 +33,63 @@ def _build_key_sequence():
                 for phase in exp.PHASE_NAMES:
                     yield (m, regime, activation, sigma, phase)
 
-_key_iter = _build_key_sequence()
 
-_original_train = exp.train   # keep a reference to the real function
+
+def _build_ergodic_key_sequence():
+    """
+    ergodic_losses() is called TWICE per phase in run_experiment.py —
+    once for train loss and once for test loss.
+    """
+    for m in exp.Ms:
+        for regime, activation in exp.CONFIGS:
+            for sigma in exp.NOISE_VARS:
+                for phase in exp.PHASE_NAMES:
+                    yield (m, regime, activation, sigma, phase, "train")
+                    yield (m, regime, activation, sigma, phase, "test")
+
+
+_original_train = exp.train
+_original_ergodic_losses = exp.ergodic_losses
+
+
+# Runtime accumulators
+train_runtime_totals = defaultdict(float)
+train_runtime_counts = defaultdict(int)
+
+ergodic_runtime_totals = defaultdict(float)
+ergodic_runtime_counts = defaultdict(int)
+
 
 def _timed_train(*args, **kwargs):
-    key = next(_key_iter)          # (m, regime, activation, sigma, phase)
-    t0  = time.perf_counter()
+    key = next(_train_key_iter)
+
+    t0 = time.perf_counter()
     result = _original_train(*args, **kwargs)
     elapsed = time.perf_counter() - t0
 
-    m, regime, activation, sigma, phase = key
-    runtime_records.append({
-        "width":      m,
-        "regime":     regime,
-        "activation": activation,
-        "noise_var":  sigma,
-        "phase":      phase,
-        "runtime_s":  elapsed,
-    })
+    train_runtime_totals[key] += elapsed
+    train_runtime_counts[key] += 1
+
     return result
 
-# Patch the name inside run_experiment's own namespace
+
+def _timed_ergodic_losses(*args, **kwargs):
+    key = next(_ergodic_key_iter)
+
+    t0 = time.perf_counter()
+    result = _original_ergodic_losses(*args, **kwargs)
+    elapsed = time.perf_counter() - t0
+
+    ergodic_runtime_totals[key] += elapsed
+    ergodic_runtime_counts[key] += 1
+
+    return result
+
+
+# Patch both functions inside run_experiment's namespace
 exp.train = _timed_train
+exp.ergodic_losses = _timed_ergodic_losses
+
 
 def _fmt(seconds: float) -> str:
     if seconds >= 60:
@@ -53,94 +98,97 @@ def _fmt(seconds: float) -> str:
     return f"{seconds:.7f}s"
 
 
-def save_runtime_csv(path: str = "runtime_results.csv") -> None:
-    """Write every individual phase record plus subtotal/total rows to a CSV."""
+def build_average_records():
+    train_records = []
+    ergodic_records = []
+
+    for key, total_time in train_runtime_totals.items():
+        m, regime, activation, sigma, phase = key
+        avg_time = total_time / train_runtime_counts[key]
+
+        train_records.append({
+            "width": m,
+            "regime": regime,
+            "activation": activation,
+            "noise_var": sigma,
+            "phase": phase,
+            "runtime_s": avg_time,
+        })
+
+    for key, total_time in ergodic_runtime_totals.items():
+        m, regime, activation, sigma, phase, call_type = key
+        avg_time = total_time / ergodic_runtime_counts[key]
+
+        ergodic_records.append({
+            "width": m,
+            "regime": regime,
+            "activation": activation,
+            "noise_var": sigma,
+            "phase": phase,
+            "call_type": call_type,
+            "runtime_s": avg_time,
+        })
+
+    return train_records, ergodic_records
+
+
+def save_runtime_csv(records, path="runtime_results.csv"):
     import csv
 
-    noise_totals  = defaultdict(float)
-    config_totals = defaultdict(float)
-    grand_total   = 0.0
+    fieldnames = [
+        "width",
+        "regime",
+        "activation",
+        "noise_var",
+        "phase",
+        "runtime_s",
+    ]
 
-    for rec in runtime_records:
-        k_noise  = (rec["width"], rec["regime"], rec["activation"], rec["noise_var"])
-        k_config = (rec["width"], rec["regime"], rec["activation"])
-        noise_totals[k_noise]   += rec["runtime_s"]
-        config_totals[k_config] += rec["runtime_s"]
-        grand_total             += rec["runtime_s"]
-
-    rows = []
-    prev_noise_key  = None
-    prev_config_key = None
-
-    for rec in runtime_records:
-        m      = rec["width"]
-        regime = rec["regime"]
-        act    = rec["activation"]
-        sigma  = rec["noise_var"]
-        phase  = rec["phase"]
-        rt     = rec["runtime_s"]
-
-        k_noise  = (m, regime, act, sigma)
-        k_config = (m, regime, act)
-
-        # Insert subtotal rows when group changes
-        if prev_noise_key is not None and k_noise != prev_noise_key:
-            rows.append({
-                "width": prev_noise_key[0], "regime": prev_noise_key[1],
-                "activation": prev_noise_key[2], "noise_var": prev_noise_key[3],
-                "phase": "SUBTOTAL", "runtime_s": f"{noise_totals[prev_noise_key]:.7f}",
-            })
-        if prev_config_key is not None and k_config != prev_config_key:
-            rows.append({
-                "width": prev_config_key[0], "regime": prev_config_key[1],
-                "activation": prev_config_key[2], "noise_var": "",
-                "phase": "CONFIG TOTAL", "runtime_s": f"{config_totals[prev_config_key]:.7f}",
-            })
-
-        rows.append({
-            "width": m, "regime": regime, "activation": act,
-            "noise_var": f"{sigma:.2f}", "phase": phase,
-            "runtime_s": f"{rt:.7f}",
-        })
-
-        prev_noise_key  = k_noise
-        prev_config_key = k_config
-
-    # Close out final groups
-    if prev_noise_key:
-        rows.append({
-            "width": prev_noise_key[0], "regime": prev_noise_key[1],
-            "activation": prev_noise_key[2], "noise_var": prev_noise_key[3],
-            "phase": "SUBTOTAL", "runtime_s": f"{noise_totals[prev_noise_key]:.7f}",
-        })
-    if prev_config_key:
-        rows.append({
-            "width": prev_config_key[0], "regime": prev_config_key[1],
-            "activation": prev_config_key[2], "noise_var": "",
-            "phase": "CONFIG TOTAL", "runtime_s": f"{config_totals[prev_config_key]:.7f}",
-        })
-
-    rows.append({
-        "width": "", "regime": "", "activation": "", "noise_var": "",
-        "phase": "GRAND TOTAL", "runtime_s": f"{grand_total:.7f}",
-    })
-
-    fieldnames = ["width", "regime", "activation", "noise_var", "phase", "runtime_s"]
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
 
-    print(f"\n  Runtime CSV saved to: {os.path.abspath(path)}")
+        for row in records:
+            row = row.copy()
+            row["runtime_s"] = f"{row['runtime_s']:.7f}"
+            writer.writerow(row)
+
+    print(f"\nAverage train runtime CSV saved to: {os.path.abspath(path)}")
 
 
-def print_runtime_table() -> None:
+
+def save_ergodic_runtime_csv(records, path="ergodic_runtime_results.csv"):
+    import csv
+
+    fieldnames = [
+        "width",
+        "regime",
+        "activation",
+        "noise_var",
+        "phase",
+        "call_type",
+        "runtime_s",
+    ]
+
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for row in records:
+            row = row.copy()
+            row["runtime_s"] = f"{row['runtime_s']:.7f}"
+            writer.writerow(row)
+
+    print(f"Average ergodic runtime CSV saved to: {os.path.abspath(path)}")
+
+
+def _print_table(records, title):
     W_WIDTH = 7
     W_REGIME = 12
-    W_ACT   = 12
-    W_NOISE  = 10
-    W_PHASE  = 14
-    W_TIME   = 18
+    W_ACT = 12
+    W_NOISE = 10
+    W_PHASE = 14
+    W_TIME = 18
 
     header = (
         f"{'Width':>{W_WIDTH}} "
@@ -148,86 +196,60 @@ def print_runtime_table() -> None:
         f"{'Activation':<{W_ACT}} "
         f"{'Noise Var':>{W_NOISE}} "
         f"{'Phase':<{W_PHASE}} "
-        f"{'Runtime':>{W_TIME}}"
+        f"{'Avg Runtime':>{W_TIME}}"
     )
+
     sep = "-" * len(header)
 
     print("\n")
     print("=" * len(header))
-    print("  RUNTIME SUMMARY")
+    print(f"  {title}")
     print("=" * len(header))
     print(header)
     print(sep)
 
-    noise_totals  = defaultdict(float)
-    config_totals = defaultdict(float)
-    grand_total   = 0.0
+    total = 0.0
 
-    prev_key = None
-    for rec in runtime_records:
-        m      = rec["width"]
-        regime = rec["regime"]
-        act    = rec["activation"]
-        sigma  = rec["noise_var"]
-        phase  = rec["phase"]
-        rt     = rec["runtime_s"]
-
-        noise_totals[(m, regime, act, sigma)] += rt
-        config_totals[(m, regime, act)]       += rt
-        grand_total                           += rt
-
-        cur_key = (m, regime, act, sigma)
-        if prev_key is not None and cur_key != prev_key:
-            prev_m, prev_regime, prev_act, prev_sigma = prev_key
-            print(
-                f"{'':>{W_WIDTH}} {'':>{W_REGIME}} {'':>{W_ACT}} "
-                f"{'':>{W_NOISE}} {'  subtotal':<{W_PHASE}} "
-                f"{_fmt(noise_totals[prev_key]):>{W_TIME}}"
-            )
-            print(sep)
-            if (m, regime, act) != (prev_m, prev_regime, prev_act):
-                print(
-                    f"{'':>{W_WIDTH}} {'':>{W_REGIME}} {'':>{W_ACT}} "
-                    f"{'':>{W_NOISE}} {'  CONFIG TOTAL':<{W_PHASE}} "
-                    f"{_fmt(config_totals[(prev_m, prev_regime, prev_act)]):>{W_TIME}}"
-                )
-                print("=" * len(header))
+    for rec in records:
+        total += rec["runtime_s"]
 
         print(
-            f"{m:>{W_WIDTH}} "
-            f"{regime:<{W_REGIME}} "
-            f"{act:<{W_ACT}} "
-            f"{sigma:>{W_NOISE}.2f} "
-            f"{phase:<{W_PHASE}} "
-            f"{_fmt(rt):>{W_TIME}}"
-        )
-        prev_key = cur_key
-
-    # close out last group
-    if prev_key is not None:
-        prev_m, prev_regime, prev_act, _ = prev_key
-        print(
-            f"{'':>{W_WIDTH}} {'':>{W_REGIME}} {'':>{W_ACT}} "
-            f"{'':>{W_NOISE}} {'  subtotal':<{W_PHASE}} "
-            f"{_fmt(noise_totals[prev_key]):>{W_TIME}}"
-        )
-        print(sep)
-        print(
-            f"{'':>{W_WIDTH}} {'':>{W_REGIME}} {'':>{W_ACT}} "
-            f"{'':>{W_NOISE}} {'  CONFIG TOTAL':<{W_PHASE}} "
-            f"{_fmt(config_totals[(prev_m, prev_regime, prev_act)]):>{W_TIME}}"
+            f"{rec['width']:>{W_WIDTH}} "
+            f"{rec['regime']:<{W_REGIME}} "
+            f"{rec['activation']:<{W_ACT}} "
+            f"{rec['noise_var']:>{W_NOISE}.2f} "
+            f"{rec['phase']:<{W_PHASE}} "
+            f"{_fmt(rec['runtime_s']):>{W_TIME}}"
         )
 
-    print("=" * len(header))
+    print(sep)
     print(
         f"{'':>{W_WIDTH}} {'':>{W_REGIME}} {'':>{W_ACT}} "
-        f"{'':>{W_NOISE}} {'  GRAND TOTAL':<{W_PHASE}} "
-        f"{_fmt(grand_total):>{W_TIME}}"
+        f"{'':>{W_NOISE}} {'AVERAGE TOTAL':<{W_PHASE}} "
+        f"{_fmt(total):>{W_TIME}}"
     )
     print("=" * len(header))
 
 
 if __name__ == "__main__":
-    exp.main()
-    print_runtime_table()
-    save_runtime_csv("runtime_results.csv")
+
+    for run_idx in range(N_RUNS):
+        print(f"\n===== TIMING RUN {run_idx + 1}/{N_RUNS} =====")
+
+        # Reset iterators each run
+        _train_key_iter = _build_key_sequence()
+        _ergodic_key_iter = _build_ergodic_key_sequence()
+
+        exp.main()
+
+    train_records, ergodic_records = build_average_records()
+
+    _print_table(train_records, "AVERAGE TRAIN RUNTIME SUMMARY")
+    _print_table(ergodic_records, "AVERAGE ERGODIC RUNTIME SUMMARY")
+
+    save_runtime_csv(train_records, "runtime_results.csv")
+    save_ergodic_runtime_csv(
+        ergodic_records,
+        "ergodic_runtime_results.csv",
+    )
+
